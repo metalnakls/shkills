@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 LEASE = 7200
 QUEUE_PATH = Path(__file__).resolve().parent.parent.parent / "queue/scripts/queue"
-QUEUE_DIGEST = "5c934299700f1ea723befc445676d69e55efd11e640c1056997942499f456d47"
+QUEUE_DIGEST = "ad42134b0de578ba4e14bf90f1d3312569d91c8a01a7b1e94a1d31a790d7131e"
 
 
 def require(ok, message):

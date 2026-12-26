@@ -38,6 +38,6 @@ multinator --agent a claim "Fix export"
 multinator --agent a commit "Fix export" --file export.py --complete "Fix export"
 ```
 
-The person named by `--owner` stays responsible when agents change. `--complete` closes an existing item and releases the matching claim on success. Use `--assign "Fix export" alex` to reassign, `--block` or `--resume` to change status, and `--idea` to record a suggestion. Use `--done` for finished work without a prior entry.
+New items default to the Git committer's display name. Override with `--owner` or opt out per repository with `--owners off`. Claims never change an assignment. `--complete` closes an existing item and releases the matching claim on success. Use `--assign "Fix export" alex` to reassign, `--block` or `--resume` to change status, and `--idea` to record a suggestion. Use `--done` for finished work without a prior entry.
 
 Choose either integrated queue flags or a standalone queue edit. If the queue already has unstaged changes, the integrated flags stop. Review it and use `--file queue.md` only when you own the entire diff. Keep existing commit and publication permissions.

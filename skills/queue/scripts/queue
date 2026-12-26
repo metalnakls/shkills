@@ -19,7 +19,8 @@ HEADINGS = {
     "Held": ("on hold", "held", "deferred", "paused", "cancelled", "canceled", "archived"),
 }
 ITEM = re.compile(r"^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(?:\d{4}-\d\d-\d\d — )?(.+)$")
-OWNERS = "<!-- queue: owners -->"
+OWNERS_ON = "<!-- queue: owners -->"
+OWNERS_OFF = "<!-- queue: owners off -->"
 TAG = " · owner: "
 
 
@@ -39,12 +40,15 @@ def split_owner(value):
 
 def owner_name(value):
     if value is None:
-        value = os.environ.get("GIT_COMMITTER_NAME") or subprocess.run(
-            ["git", "config", "--get", "user.name"], capture_output=True, text=True
-        ).stdout.rstrip("\n")
+        value = os.environ.get("GIT_COMMITTER_NAME")
+        for setting in ("committer.name", "user.name"):
+            if value:
+                break
+            value = subprocess.run(["git", "config", "--get", setting],
+                                   capture_output=True, text=True).stdout.rstrip("\n")
     value = value.lstrip("@")
     require(re.fullmatch(r"[\w.'’-]+(?: [\w.'’-]+)*", value) and key(value),
-            "Supply a display name or handle, without an email.")
+            "Use --owner with a display name or handle, or turn off default owners for this repo.")
     return value
 
 
@@ -142,14 +146,14 @@ def change(text, action, title, owner=None):
     require(not any(re.match(r"^ {0,3}(`{3}|~~~)", s) for s in lines),
             "Edit queues containing code blocks directly to preserve their structure.")
     if action == "owners":
-        if (title == "on") == (OWNERS in lines):
-            return text
-        if title == "on":
+        marker = OWNERS_ON if title == "on" else OWNERS_OFF
+        previous = OWNERS_OFF if title == "on" else OWNERS_ON
+        if previous in lines:
+            lines[lines.index(previous)] = marker
+        elif marker not in lines:
             if not lines:
                 lines.append("# Queue")
-            lines.insert(1 if lines[0].startswith("# ") else 0, OWNERS)
-        else:
-            lines.remove(OWNERS)
+            lines.insert(1 if lines[0].startswith("# ") else 0, marker)
     else:
         title = title.strip(" ")
         require(not title.startswith("**") and key(title) and title.isprintable() and TAG not in title,
@@ -175,7 +179,7 @@ def change(text, action, title, owner=None):
         else:
             require(action in ("add", "idea", "record", "tiny"), "No matching task.")
         if action in DEST:
-            if not who and OWNERS in lines and (not row or action == "add"):
+            if not row and not who and OWNERS_OFF not in lines:
                 who = owner_name(None)
             insert(lines, DEST[action], title, who, action == "tiny")
     if lines == text.splitlines():

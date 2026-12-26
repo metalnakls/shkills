@@ -22,7 +22,7 @@ For a manual install, copy the entire skill folder into your agent’s skills di
 
 **queue** · “Add the export bug to the queue and assign it to sam. Keep the new layout as an idea.”
 
-The [helper](skills/queue/scripts/queue) runs from any Git worktree with Python 3.8+. It edits the primary checkout’s `queue.md` without staging or committing. Run `queue owners on` to default new tasks to the committer. See the [command examples](skills/queue/SKILL.md#helper).
+The [helper](skills/queue/scripts/queue) runs from any Git worktree with Python 3.8+. It edits the primary checkout’s `queue.md` without staging or committing. New tasks show the Git committer’s name by default. Use `queue owners off` to opt out. See the [command examples](skills/queue/SKILL.md#helper).
 
 **multinator** · “Claim the export fix. Commit my change and leave the other agent’s edit alone.”
 

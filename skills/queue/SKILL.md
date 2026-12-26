@@ -30,7 +30,7 @@ Use the title without the date or owner. Matching ignores case, extra spaces and
 
 ## Shared projects
 
-Ownership is optional. With the team's agreement, run `queue owners on` once and commit the result. New items default to the Git committer's display name. Check that the name is suitable for this repository. Use a public alias with `--owner` instead if needed. An explicit owner works even with defaults off.
+New items default to the Git committer's display name. The name is visible to anyone who can read the queue. Use `--owner` to assign someone else or supply a public alias. Run `queue owners off` to opt out for a repository and `queue owners on` to restore the default. Explicit assignments work in both modes.
 
 ```sh
 queue add "Fix export" --owner sam
