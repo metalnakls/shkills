@@ -1,0 +1,4 @@
+interface:
+  display_name: "Big Picture"
+  short_description: "Find why regressions recur and fix the development process"
+  default_prompt: "Use $big-picture to trace recurring bugs and identify why existing checks missed them."
