@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""One Markdown queue in the primary Git checkout. No staging or commits."""
+import argparse
+from contextlib import contextmanager
+from datetime import date
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+HEADINGS = {
+    "Queue": ("queue", "work queue", "open", "work in order", "tasks", "active", "in progress", "todo"),
+    "Ideas": ("ideas",),
+    "Blocked": ("blocked", "blockers"),
+    "Completed": ("completed", "done"),
+    "Held": ("on hold", "held", "deferred", "paused", "cancelled", "canceled", "archived"),
+}
+ITEM = re.compile(r"^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(?:\d{4}-\d\d-\d\d — )?(.+)$")
+OWNERS = "<!-- queue: owners -->"
+TAG = " · owner: "
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def key(value):
+    return " ".join(value.casefold().split()).rstrip(".")
+
+
+def split_owner(value):
+    title, sep, who = value.rpartition(TAG)
+    return (title, who) if sep else (value, "")
+
+
+def owner_name(value):
+    if value is None:
+        value = os.environ.get("GIT_COMMITTER_NAME") or subprocess.run(
+            ["git", "config", "--get", "user.name"], capture_output=True, text=True
+        ).stdout.rstrip("\n")
+    value = value.lstrip("@")
+    require(re.fullmatch(r"[\w.'’-]+(?: [\w.'’-]+)*", value) and key(value),
+            "Supply a display name or handle, without an email.")
+    return value
+
+
+def heading(line):
+    return next((s for s, names in HEADINGS.items() if key(line[3:]) in names), None)
+
+
+def entries(text):
+    """Match top-level titles, leaving procedures and attached notes in place."""
+    state = "Queue"
+    lines = text.splitlines()
+    following = {}
+    sibling = ""
+    for i in reversed(range(len(lines))):
+        if lines[i].strip():
+            following[i], sibling = sibling, lines[i]
+    fence = ""
+    for i, line in enumerate(lines):
+        if fence:
+            if re.fullmatch(r" *" + fence + fence[0] + r"*\s*", line):
+                fence = ""
+            continue
+        start = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if start:
+            fence = start[1]
+            continue
+        if line.startswith("## "):
+            state = heading(line)
+            continue
+        if not state:
+            continue
+        m = ITEM.match(line)
+        if not m and not line.startswith("**"):
+            continue
+        value = split_owner(m[1] if m else line)[0]
+        bold = re.match(r"^\*\*(.+?)\*\*", value)
+        label = bold[1] if bold else value
+        if key(label):
+            simple = bool(m and not bold and (not following[i] or
+                          re.match(r"^(?:#|[-*+] |\d+[.)] )", following[i])))
+            checked = re.match(r"^[-*+] \[[xX]\]", line)
+            yield ("Completed" if checked else state), label, line, simple
+
+
+def lookup(text, title, *, partial=False):
+    k = key(title)
+    require(k and title.isprintable() and TAG not in title, "Use a single plain task title.")
+    rows = list(entries(text))
+    matches = [r for r in rows if key(r[1]) == k]
+    if partial and not matches:
+        matches = [r for r in rows if r[0] == "Queue" and k in key(r[1])]
+    require(len(matches) <= 1, "Several tasks match. Edit the exact line instead.")
+    return matches[0] if matches else None
+
+
+def insert(lines, section, title, who, tiny):
+    if not lines:
+        lines.append("# Queue")
+    headers = [i for i, s in enumerate(lines) if s.startswith("## ") and heading(s) == section]
+    require(len(headers) <= 1, "Several matching sections. Edit queue.md directly.")
+    if not headers:
+        lines.extend(["", "## " + section])
+        start = len(lines)
+    else:
+        start = headers[0] + 1
+    end = next((i for i in range(start, len(lines)) if lines[i].startswith("#")), len(lines))
+    while end > start and not lines[end-1].strip():
+        end -= 1
+    prefix = "- " + date.today().isoformat() + " — "
+    suffix = TAG + who if who else ""
+    if tiny:
+        require(" · " not in title, "Use one short fix per entry.")
+        prefix += "Small fixes — "
+        for i in range(start, end):
+            body, author = split_owner(lines[i])
+            if body.startswith(prefix) and author == who:
+                if key(title) not in map(key, body[len(prefix):].split(" · ")):
+                    lines[i] = body + " · " + title + suffix
+                return
+    lines.insert(end, prefix + title + suffix)
+
+
+# "record" also accepts finished work that had no open entry.
+DEST = {"add": "Queue", "resume": "Queue", "idea": "Ideas", "block": "Blocked",
+        "done": "Completed", "record": "Completed", "tiny": "Completed"}
+MOVES = {"Ideas": ("add",), "Queue": ("block", "done", "record"),
+         "Blocked": ("resume", "done", "record")}
+
+
+def change(text, action, title, owner=None):
+    """Return the edited text. Preserve owners when changing status."""
+    lines = text.splitlines()
+    require(not any(s.startswith(("<<<<<<< ", "=======", ">>>>>>> ")) for s in lines),
+            "Resolve queue.md conflicts first.")
+    require(not any(re.match(r"^ {0,3}(`{3}|~~~)", s) for s in lines),
+            "Edit queues containing code blocks directly to preserve their structure.")
+    if action == "owners":
+        if (title == "on") == (OWNERS in lines):
+            return text
+        if title == "on":
+            if not lines:
+                lines.append("# Queue")
+            lines.insert(1 if lines[0].startswith("# ") else 0, OWNERS)
+        else:
+            lines.remove(OWNERS)
+    else:
+        title = title.strip(" ")
+        require(not title.startswith("**") and key(title) and title.isprintable() and TAG not in title,
+                "Use a single plain task title.")
+        row = lookup(text, title) if action != "tiny" else None
+        who = owner_name(owner) if owner is not None else ""
+        if row:
+            state, title, original, simple = row
+            body, old_owner = split_owner(original)
+            if action not in ("assign", "unassign"):
+                require(not who or who == old_owner or (state == "Ideas" and action == "add" and not old_owner),
+                        "Use assign to change ownership.")
+                if state == DEST[action] or action == "idea":
+                    return text
+                require(action in MOVES.get(state, ()), "Preserve this status. Use add for ideas or resume for blockers.")
+                who = old_owner or who
+            require(simple and lines.count(original) == 1 and state in MOVES,
+                    "Edit this entry directly to preserve its notes or status.")
+            if action in ("assign", "unassign"):
+                lines[lines.index(original)] = body + (TAG + who if who else "")
+            else:
+                lines.remove(original)
+        else:
+            require(action in ("add", "idea", "record", "tiny"), "No matching task.")
+        if action in DEST:
+            if not who and OWNERS in lines and (not row or action == "add"):
+                who = owner_name(None)
+            insert(lines, DEST[action], title, who, action == "tiny")
+    if lines == text.splitlines():
+        return text
+    newline = "\r\n" if "\r\n" in text else "\n"
+    return newline.join(lines) + newline
+
+
+def primary():
+    require(not any(k in os.environ for k in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")),
+            "Use a normal checkout.")
+    data = subprocess.check_output(["git", "worktree", "list", "--porcelain", "-z"])
+    path, kind, *_ = data.split(b"\0")
+    require(path.startswith(b"worktree ") and kind != b"bare", "No primary checkout.")
+    root = Path(os.fsdecode(path[9:])).resolve(strict=True)
+    require((root / ".git").exists(), "Missing primary checkout.")
+    return root
+
+
+@contextmanager
+def locked(root):
+    """Serialize local writers via a temporary lock beside the primary index."""
+    gd = subprocess.check_output(["git", "-C", str(root), "rev-parse", "--absolute-git-dir"])
+    path = Path(os.fsdecode(gd.rstrip(b"\n"))) / "queue-md.lock"
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            path.touch(mode=0o600, exist_ok=False)
+            break
+        except FileExistsError:
+            require(time.monotonic() < deadline, "Queue is busy. Check for an active writer.")
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        path.unlink()
+
+
+def read(path):
+    require(not path.is_symlink() and (not path.exists() or path.is_file()), "Unsafe queue.md path.")
+    return path.read_bytes() if path.exists() else None
+
+
+def save(path, before, after):
+    """Leave independent edits intact and never expose a partially written queue."""
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".queue-")
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(after)
+        if before is not None:
+            temp.chmod(path.stat().st_mode & 0o777)
+        require(read(path) == before, "Queue changed. Reread it before retrying.")
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="queue", description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    show = commands.add_parser("list", help="Show open and blocked tasks")
+    show.add_argument("--all", action="store_true", help="Include ideas and history")
+    show.add_argument("--owner", help="Match a display name")
+    commands.add_parser("owners", help="Default new entries to the Git committer").add_argument("mode", choices=["on", "off"])
+    for action in ("add", "idea", "tiny", "assign", "unassign", "block", "resume", "done"):
+        sub = commands.add_parser(action)
+        sub.add_argument("title")
+        if action in ("add", "idea", "tiny"):
+            sub.add_argument("--owner")
+        if action == "assign":
+            sub.add_argument("owner")
+    a = parser.parse_args()
+    root = primary()
+    path = root / "queue.md"
+    if a.action == "list":
+        for state, title, original, _ in entries((read(path) or b"").decode()):
+            if a.all or state in ("Queue", "Blocked"):
+                if not a.owner or key(a.owner.lstrip("@")) == key(split_owner(original)[1]):
+                    print(state, original)
+        return
+    with locked(root):
+        before = read(path)
+        text = (before or b"").decode()
+        after = change(text, a.action, a.mode if a.action == "owners" else a.title, getattr(a, "owner", None))
+        if text != after:
+            save(path, before, after.encode())
+            print("Updated", path)
+        else:
+            print("Unchanged")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as err:
+        sys.exit("Stopped. " + str(err))

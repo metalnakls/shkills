@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Coordinate local agents and commit scoped Git changes. Never pushes."""
+import argparse
+from contextlib import closing
+from functools import lru_cache
+import hashlib
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+
+LEASE = 7200
+QUEUE_PATH = Path(__file__).resolve().parent.parent.parent / "queue/scripts/queue"
+QUEUE_DIGEST = "5c934299700f1ea723befc445676d69e55efd11e640c1056997942499f456d47"
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+@lru_cache(maxsize=1)
+def queue_api():
+    # Only load the matching helper beside this installation, never from the target repo.
+    path = QUEUE_PATH
+    require(path.is_file() and hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest() == QUEUE_DIGEST,
+            "Install the matching queue skill alongside this skill for queue operations.")
+    return SimpleNamespace(**runpy.run_path(str(path)))
+
+
+def digest(*parts):
+    return hashlib.sha256(b"\0".join(os.fsencode(p) for p in parts)).hexdigest()
+
+
+def key(label):
+    return " ".join(label.casefold().split()).rstrip(".")
+
+
+def primary():
+    require(not any(k in os.environ for k in ("GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_DIR", "GIT_COMMON_DIR")),
+            "Use a normal checkout.")
+    raw = subprocess.check_output(["git", "worktree", "list", "--porcelain", "-z"])
+    first, kind, *_ = raw.split(b"\0")
+    require(first.startswith(b"worktree ") and kind != b"bare", "No primary checkout.")
+    return Path(os.fsdecode(first[9:])).resolve(strict=True)
+
+
+def local_state():
+    raw = subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"])
+    return Path(os.fsdecode(raw.rstrip(b"\n"))).resolve() / "multinator.sqlite3"
+
+
+def claims(root, labels, action, agent, state):
+    require(state.resolve() == state, "Unexpected claim database path.")
+    if action == "status":
+        label, = labels
+        require(key(label) and label.isprintable(), "Use a single task title.")
+        if not state.exists():
+            return "available"
+        with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT owner, until FROM claims WHERE task=? AND until>?",
+                             (digest(root, key(label)), time.time())).fetchone()
+            if not row:
+                return "available"
+            who = "yours" if agent and row[0] == digest(agent) else "busy"
+            return who + " until " + time.strftime("%H:%M", time.localtime(row[1]))
+    if not state.exists():
+        require(action != "own", "Claim this task before using --finish.")
+        state.touch(mode=0o600, exist_ok=True)
+    with closing(sqlite3.connect(state)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS claims (task TEXT PRIMARY KEY, owner TEXT, until INTEGER, project TEXT)")
+        now = int(time.time())
+        db.execute("DELETE FROM claims WHERE until<=?", (now,))
+        for label in labels:
+            require(key(label) and label.isprintable(), "Use a single task title.")
+            task = digest(root, key(label))
+            row = db.execute("SELECT owner, until FROM claims WHERE task=?", (task,)).fetchone()
+            if action == "own":
+                require(row, "Use --finish with the exact title of your active claim.")
+            if row:
+                require(agent and row[0] == digest(agent), "Already claimed by another agent until " +
+                        time.strftime("%H:%M", time.localtime(row[1])) + ". Coordinate first.")
+            if action == "claim":
+                require(agent, "Supply a stable per-agent identifier.")
+                db.execute("INSERT OR REPLACE INTO claims(task,owner,until,project) VALUES (?,?,?,?)",
+                           (task, digest(agent), now + LEASE, digest(root)))
+            elif action == "release" and row:
+                db.execute("DELETE FROM claims WHERE task=?", (task,))
+    return "claimed for 2h" if action == "claim" else "released"
+
+
+def claim_action(query, action, agent, state):
+    root = primary()
+    path = root / "queue.md"
+    require(not path.is_symlink(), "Unexpected queue path.")
+    if path.is_file() and QUEUE_PATH.is_file():
+        item = queue_api().lookup(path.read_text(), query, partial=True)
+        if item:
+            require(action != "claim" or item[0] == "Queue", "Only open tasks can be claimed.")
+            query = item[1]
+    return claims(root, [query], action, agent, state)
+
+
+def queue_requested(a):
+    return any((a.task, a.idea, a.done, a.tiny, a.update, a.complete, a.owners,
+                a.assign, a.unassign, a.block, a.resume))
+
+
+def update_queue(text, args):
+    q = queue_api()
+    if args.owners:
+        text = q.change(text, "owners", args.owners)
+    for old, new in args.update:
+        require(len(old.splitlines()) == len(new.splitlines()) == 1 and old.strip() and new.strip()
+                and text.splitlines().count(old) == 1, "Queue item changed or ambiguous.")
+        text = re.sub("^" + re.escape(old) + r"(?=\r?$)", lambda _: new, text, count=1, flags=re.M)
+    for action, titles in (("idea", args.idea), ("add", args.task), ("tiny", args.tiny)):
+        for title in titles:
+            text = q.change(text, action, title, args.owner)
+    for title, who in args.assign:
+        text = q.change(text, "assign", title, who)
+    for action, titles in (("unassign", args.unassign), ("block", args.block), ("resume", args.resume)):
+        for title in titles:
+            text = q.change(text, action, title)
+    finished = list(args.done)
+    for query in args.complete:
+        found = q.lookup(text, query, partial=True)
+        require(found is not None, "No matching task. Use --done to record new work.")
+        finished.append(found[1])
+    for title in finished:
+        text = q.change(text, "record", title)
+    args.finished = finished + args.tiny + args.block
+    return text
+
+
+BLOCKED = re.compile(r"(^|/)(\.git|\.env[^/]*|\.ssh|\.aws|\.npmrc|\.netrc|\.DS_Store|id_(rsa|ed25519)|secrets?|credentials?|scratch|exports?|node_modules|\.build|DerivedData|private|local\.config)([./]|$)|\.(key|pem|p12|pfx|mobileprovision|keystore|sqlite3?|db|log)$", re.I)
+SENSITIVE_CONTENT = re.compile(rb"-----BEGIN [\w ]*PRIVATE KEY-----|(?:gh[pousr]_|github_pat_|sk-(?:proj-)?|AKIA|xox[baprs]-)[\w-]{16,}|(?:password|passwd|secret|api[_-]?key|access[_-]?token|authorization)['\"]?\s*[:=]\s*['\"]?\S{8,}|://[^/ \n:]+:[^/ \n]+@|codex[:]/[/]threads/", re.I)
+
+
+def commit(a, agent, state, timestamp=None):
+    require(a.owner is None or a.task or a.idea or a.tiny, "Use --owner with --task, --idea or --tiny.")
+    root = primary()
+    if queue_requested(a) or "queue.md" in a.file or any(x[0] == "queue.md" for x in a.edit):
+        require(Path.cwd() == root, "Use the primary checkout for queue.md.")
+        if QUEUE_PATH.is_file() or queue_requested(a) or "queue.md" not in a.file:
+            with queue_api().locked(root):
+                return _commit(a, root, agent, state, timestamp)
+    return _commit(a, root, agent, state, timestamp)
+
+
+def _commit(a, main_root, agent, state, timestamp):
+    require(not any(k in os.environ for k in ("GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_DIR", "GIT_COMMON_DIR")),
+            "Use a normal checkout.")
+    env = dict(os.environ, GIT_LITERAL_PATHSPECS="1")
+    def git(*args, data=None, optional=False):
+        result = subprocess.run(["git", *args], input=data, capture_output=True, env=env)
+        if result.returncode:
+            if optional:
+                return None
+            raise ValueError("git " + args[0] + " failed. " + result.stderr.decode(errors="replace").strip()[-320:])
+        return result.stdout
+
+    root = Path(git("rev-parse", "--show-toplevel").decode().strip())
+    require(Path.cwd() == root, "Run from the repository root.")
+    gd = Path(git("rev-parse", "--absolute-git-dir").decode().strip())
+    require(git("symbolic-ref", "-q", "HEAD", optional=True), "Detached HEAD.")
+    require(not any((gd / k).exists() for k in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer")),
+            "Git operation in progress.")
+    paths = list(a.file)
+    edits = {}
+    for path, old, new in a.edit:
+        edits.setdefault(path, []).append((old, new))
+    a.finished = []
+    if queue_requested(a):
+        edits.setdefault("queue.md", [])
+    paths += list(edits)
+    require(paths and len(paths) == len(set(paths)), "Choose distinct files or supply queue entries.")
+    for name in paths:
+        path = Path(name)
+        require(not path.is_absolute() and str(path) == name and path.resolve() == root/path and ".." not in path.parts
+                and not BLOCKED.search(name) and not re.search(r"(^|/)\.git(/|$)", name, re.I) and not re.search(r"[\x00-\x1f]", name)
+                and (path.is_file() or (name == "queue.md" and not path.exists())),
+                "Unsafe or missing path. Use exact regular files.")
+    # Use Git's index lock as a private staging area. A failure leaves the real index alone.
+    index = gd / "index"
+    lock = gd / "index.lock"
+    lock.touch(exist_ok=False, mode=0o600)
+    owns_lock = True
+    empty = None
+    try:
+        if index.exists():
+            shutil.copyfile(index, lock)
+        env["GIT_INDEX_FILE"] = str(lock)
+        if not index.exists():
+            env.pop("GIT_INDEX_FILE")
+            require(git("rev-parse", "--verify", "HEAD", optional=True) is None, "Missing index.")
+            env["GIT_INDEX_FILE"] = str(gd / "multinator-empty-index")
+            require(not Path(env["GIT_INDEX_FILE"]).exists(), "Existing temporary index.")
+            empty = Path(env["GIT_INDEX_FILE"])
+            git("read-tree", "--empty")
+        head = git("rev-parse", "--verify", "HEAD", optional=True)
+        require(not git("diff", "--cached", "--name-only", "-z") and not git("ls-files", "-u"), "Existing staged or conflicted changes. Left untouched.")
+        changes, partial = {}, {}
+        for name, pairs in edits.items():
+            path = Path(name)
+            old = path.read_bytes() if path.exists() else b""
+            base = git("show", ":" + name, optional=True)
+            require(base is not None or not path.exists(), "Existing untracked " + name + ". Review first.")
+            mixed = old != (base or b"")
+            require(not mixed or (name != "queue.md" and base), "Uncommitted queue or new file. Merge first.")
+            new = old.decode()
+            staged = (base or b"").decode()
+            for src, dst in pairs:
+                require(src and new.count(src) == staged.count(src) == 1, "Ambiguous edit in " + name)
+                if mixed:
+                    require("\n" not in src and next(l for l in new.split("\n") if src in l) ==
+                            next(l for l in staged.split("\n") if src in l), "Overlapping edits in " + name)
+                new = new.replace(src, dst, 1)
+                staged = staged.replace(src, dst, 1)
+            if mixed:
+                partial[name] = staged.encode()
+            if name == "queue.md":
+                new = update_queue(new, a)
+            changes[name] = (old, new.encode())
+        if a.finish:
+            claims(main_root, a.finish, "own", agent, state)
+        a.finished.extend(a.finish)
+        if a.finished and state.exists():
+            claims(main_root, a.finished, "check", agent, state)
+        files = {name: Path(name).read_bytes() for name in a.file}
+        for name, data in files.items():
+            require(b"\0" not in data and not SENSITIVE_CONTENT.search(data), name + " may contain binary or private data. Review manually.")
+        for name, (old, new) in changes.items():
+            if new != old:
+                require(not any(SENSITIVE_CONTENT.search(line) for line in set(new.splitlines())-set(old.splitlines())), "Possible private data. Stopped.")
+        for name, (old, new) in changes.items():
+            if new != old:
+                path = Path(name)
+                require((path.read_bytes() if path.exists() else b"") == old, "Concurrent edit. Merge first.")
+                if name == "queue.md":
+                    queue_api().save(path, old if path.exists() else None, new)
+                else:
+                    path.write_bytes(new)
+        whole = [p for p in paths if p not in partial]
+        if whole:
+            git("add", "--", *whole)
+        for name, content in partial.items():
+            mode = git("ls-files", "-s", "--", name).split()[0].decode()
+            require(mode in ("100644", "100755"), "Unsupported file type.")
+            blob = git("hash-object", "-w", "--stdin", data=content).strip().decode()
+            git("update-index", "--add", "--cacheinfo", mode, blob, name)
+        require(all(Path(name).read_bytes() == data for name, data in files.items()) and
+                all(Path(name).read_bytes() == new for name, (_, new) in changes.items() if name not in partial),
+                "Concurrent edit. Merge first.")
+        actual = set(git("diff", "--cached", "--no-renames", "--name-only", "-z").split(b"\0")) - {b""}
+        require(actual <= set(map(os.fsencode, paths)), "Unexpected staged path.")
+        if not actual:
+            return "unchanged"
+        diff = git("diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-U0")
+        require(not any(s.startswith(b"Binary files ") or (s.startswith(b"+") and SENSITIVE_CONTENT.search(s)) for s in diff.splitlines()),
+                "Binary or potentially private change. Review manually.")
+        require(not SENSITIVE_CONTENT.search(a.subject.encode()) and a.subject.strip() and a.subject.isprintable(), "Check commit subject.")
+        require(git("rev-parse", "--verify", "HEAD", optional=True) == head and (not whole or not git("diff", "--name-only", "-z", "--", *whole)),
+                "Work changed. Review first.")
+        if timestamp:
+            env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = timestamp()
+        result = git("commit", "-m", a.subject)
+        os.replace(env["GIT_INDEX_FILE"], index)
+        owns_lock = empty is not None
+        message = result.decode(errors="replace").splitlines()[0]
+        if a.finished and state.exists():
+            try:
+                claims(main_root, a.finished, "release", agent, state)
+            except (OSError, sqlite3.Error, ValueError):
+                return message + " · committed, claim remains until expiry"
+        return message
+    finally:
+        if empty is not None:
+            empty.unlink(missing_ok=True)
+        if owns_lock:
+            lock.unlink(missing_ok=True)
+
+
+def commit_options(parser):
+    parser.add_argument("subject", nargs="?", default="queue")
+    parser.add_argument("--file", action="append", default=[], help="All unstaged changes in this file are mine.")
+    parser.add_argument("--edit", nargs=3, action="append", default=[], metavar=("PATH", "OLD", "NEW"))
+    parser.add_argument("--finish", action="append", default=[], metavar="TITLE", help="Release this claim after commit, without changing queue.md.")
+    parser.add_argument("--owners", choices=("on", "off"))
+    parser.add_argument("--owner", help="Owner of new tasks, ideas or small fixes")
+    parser.add_argument("--assign", nargs=2, action="append", default=[], metavar=("TITLE", "OWNER"))
+    parser.add_argument("--update", nargs=2, action="append", default=[], metavar=("OLD_LINE", "NEW_LINE"))
+    parser.add_argument("--complete", action="append", default=[], metavar="PHRASE", help="Finish one existing task by a unique part of its title.")
+    for name in ("task", "idea", "done", "tiny", "unassign", "block", "resume"):
+        parser.add_argument("--"+name, action="append", default=[], metavar="TITLE")
+
+
+def main(state=None, default_agent=None, timestamp=None):
+    parser = argparse.ArgumentParser(prog="multinator", description=__doc__)
+    parser.add_argument("--agent", help="Stable, distinct ID for this agent")
+    subs = parser.add_subparsers(dest="command", required=True)
+    for verb in ("claim", "release", "status"):
+        subs.add_parser(verb).add_argument("title")
+    commit_options(subs.add_parser("commit"))
+    a = parser.parse_args()
+    agent = a.agent or os.getenv("MULTINATOR_AGENT") or default_agent or os.getenv("CODEX_THREAD_ID")
+    state = state or local_state()
+    if a.command == "commit":
+        return commit(a, agent, state, timestamp)
+    return claim_action(a.title, a.command, agent, state)
+
+
+if __name__ == "__main__":
+    try:
+        print(main())
+    except (ValueError, OSError, subprocess.CalledProcessError, sqlite3.Error) as err:
+        sys.exit("Stopped. " + str(err))

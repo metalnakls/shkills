@@ -1,0 +1,4 @@
+interface:
+  display_name: "Multinator"
+  short_description: "Claim tasks and commit only the edits you own"
+  default_prompt: "Use $multinator to check my task claim and commit only my changes."

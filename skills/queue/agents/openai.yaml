@@ -1,0 +1,4 @@
+interface:
+  display_name: "Queue"
+  short_description: "Track tasks, ideas and owners in queue.md"
+  default_prompt: "Use $queue to show open tasks and who owns them."
