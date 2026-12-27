@@ -4,6 +4,7 @@
 - [multinator](skills/multinator/SKILL.md) — claim a task and commit only your edits
 - [klear](skills/klear/SKILL.md) — see what takes up space in a Git checkout and what you would lose by removing it
 - [big-picture](skills/big-picture/SKILL.md) — trace a recurring bug and find out why the tests missed it
+- [art](skills/art/SKILL.md) — show comparable interactive previews or generated image studies and recommend one
 
 ## Install
 
@@ -14,6 +15,7 @@ npx skills add metalnakls/shkills --skill queue
 npx skills add metalnakls/shkills --skill multinator
 npx skills add metalnakls/shkills --skill klear
 npx skills add metalnakls/shkills --skill big-picture
+npx skills add metalnakls/shkills --skill art
 ```
 
 For a manual install, copy the entire skill folder into your agent’s skills directory. Each skill works on its own. To use queue commands inside multinator, install both as siblings from the same revision.
@@ -33,3 +35,5 @@ The [helper](skills/multinator/scripts/multinator) coordinates agents in one loc
 The [audit script](skills/klear/scripts/audit.sh) runs locally with Bash and Git. Add `--history` to rank Git blobs by stored size. That option also needs Python 3. The script only reports findings.
 
 **big-picture** · “We fixed this twice. The tests pass, but the setting still resets on restart. Find the first place the saved value and the displayed value disagree.”
+
+**art** · “I like the drawings, but the list still feels wrong. Show me a few different ways it could work with the same content.”
